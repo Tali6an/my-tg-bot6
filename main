@@ -1,0 +1,831 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+COINS CASINO single-file Telegram bot
+Features:
+- Group roulette rounds (10s collection) with animation
+- Bets: number 0-36 (x20), color red/black (x2); 0 is green (~5%)
+- Short chat commands: к 100, ч 100, 17 100
+- Transfer via reply: п 100
+- Buy COINS for stars: купить/кп <номер>
+- Giveaway: /giveaway <total> <slots> [seconds] (admin only), join by reply '+'
+- Top rich users: 'топ' (max 15), 30 min cooldown per chat
+- Owner info: 'влд' (owner + co-owner)
+- Welcome message when bot added to a group with button to private rules
+- All data persisted in db.json
+"""
+import asyncio
+import logging
+import os
+import random
+import sys
+import json
+import time
+import re
+from typing import Dict, List, Any, Optional
+from html import escape as hescape
+
+from aiogram import Bot, Dispatcher, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
+
+# ==========================
+# CONFIG — Вставлен токен по просьбе (небезопасно)
+# ==========================
+BOT_TOKEN = "8304973464:AAGEcZ5nD2dO3XKgJznyhJs5TUeYqQb83hQ"
+ADMINS: List[int] = [6101005448]  # первый — владелец
+OWNER_ID = 6101005448
+COOWNER_ID = 7722736270
+OWNER_NAME = "Талиб"
+COOWNER_NAME = "Фреско"
+ADMIN_USERNAME = "dvestl"  # без @ для t.me ссылки
+# ==========================
+
+# DB
+DB_PATH = "db.json"
+MEMORY_DB: Dict[str, Dict[str, Any]] = {}
+
+def load_db():
+    global MEMORY_DB
+    try:
+        if os.path.exists(DB_PATH):
+            with open(DB_PATH, "r", encoding="utf-8") as f:
+                MEMORY_DB = json.load(f)
+        else:
+            MEMORY_DB = {}
+    except Exception:
+        logging.exception("Failed to load DB")
+        MEMORY_DB = {}
+
+def save_db():
+    try:
+        with open(DB_PATH, "w", encoding="utf-8") as f:
+            json.dump(MEMORY_DB, f, ensure_ascii=False, indent=2)
+    except Exception:
+        logging.exception("Failed to save DB")
+
+# Admin helpers
+def get_admins() -> List[int]:
+    a = MEMORY_DB.get("_admins")
+    if isinstance(a, list):
+        return [int(x) for x in a]
+    return list(ADMINS)
+
+def add_admin_to_db(user_id: int) -> bool:
+    admins = get_admins()
+    if user_id in admins:
+        return False
+    admins.append(user_id)
+    MEMORY_DB["_admins"] = admins
+    save_db()
+    return True
+
+def remove_admin_from_db(user_id: int) -> bool:
+    admins = get_admins()
+    if user_id not in admins:
+        return False
+    admins = [a for a in admins if a != user_id]
+    MEMORY_DB["_admins"] = admins
+    save_db()
+    return True
+
+def is_admin(user_id: int) -> bool:
+    return user_id in get_admins()
+
+# User data helpers
+def get_user_data(user_id: int) -> Dict[str, Any]:
+    key = str(user_id)
+    if key not in MEMORY_DB:
+        MEMORY_DB[key] = {"balance": 1000, "stars": 0, "last_bonus": 0.0, "name": None}
+        save_db()
+    return MEMORY_DB[key]
+
+def get_balance(user_id: int) -> int:
+    return int(get_user_data(user_id).get("balance", 0))
+
+def add_balance(user_id: int, amount: int):
+    if amount == 0:
+        return
+    d = get_user_data(user_id)
+    d["balance"] = get_balance(user_id) + int(amount)
+    save_db()
+
+def subtract_balance(user_id: int, amount: int) -> bool:
+    bal = get_balance(user_id)
+    if bal < amount:
+        return False
+    d = get_user_data(user_id)
+    d["balance"] = bal - int(amount)
+    save_db()
+    return True
+
+def get_stars(user_id: int) -> int:
+    return int(get_user_data(user_id).get("stars", 0))
+
+def add_stars(user_id: int, amount: int):
+    if amount == 0:
+        return
+    d = get_user_data(user_id)
+    d["stars"] = get_stars(user_id) + int(amount)
+    save_db()
+
+def subtract_stars(user_id: int, amount: int) -> bool:
+    st = get_stars(user_id)
+    if st < amount:
+        return False
+    d = get_user_data(user_id)
+    d["stars"] = st - int(amount)
+    save_db()
+    return True
+
+def get_last_bonus(user_id: int) -> float:
+    return float(get_user_data(user_id).get("last_bonus", 0.0))
+
+def set_last_bonus(user_id: int, ts: float):
+    d = get_user_data(user_id)
+    d["last_bonus"] = float(ts)
+    save_db()
+
+def save_user_name(user_id: int, full_name: Optional[str]):
+    if not full_name:
+        return
+    d = get_user_data(user_id)
+    if d.get("name") != full_name:
+        d["name"] = full_name
+        save_db()
+
+# Roulette setup
+RED_NUMBERS = {
+    1,3,5,7,9,12,14,16,18,19,21,23,25,27,30,32,34,36
+}
+ZERO_PROB = 0.05
+NUMBER_PAYOUT = 20
+COLOR_PAYOUT = 2
+BONUS_AMOUNT = 10_000
+BONUS_COOLDOWN = 10 * 3600
+
+TARIFFS = {
+    1: {"label": "100.000 COINS", "COINS": 100_000, "STARS": 25},
+    2: {"label": "250.000 COINS", "COINS": 250_000, "STARS": 60},
+    3: {"label": "750.000 COINS", "COINS": 750_000, "STARS": 150},
+}
+
+# UI helpers
+def format_money(n: int) -> str:
+    return f"{n:,}"
+
+def mention_html(uid: int, name: Optional[str] = None) -> str:
+    display = hescape(name) if name else hescape(str(uid))
+    return f'<a href="tg://user?id={uid}">{display}</a>'
+
+def user_link_html_from_message(msg_user) -> str:
+    uid = msg_user.id
+    name = hescape(msg_user.full_name or str(uid))
+    return f'<a href="tg://user?id={uid}">{name}</a>'
+
+def main_reply_keyboard(admin: bool = False) -> ReplyKeyboardMarkup:
+    kb = [
+        [KeyboardButton(text="🎮 Играть")],
+        [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💳 Пополнить баланс")],
+    ]
+    if admin:
+        kb.append([KeyboardButton(text="⚙️ Админ панель")])
+    kb.append([KeyboardButton(text="📜 Правила"), KeyboardButton(text="🎁 Бонус")])
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def inline_menu(admin: bool = False) -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
+        [InlineKeyboardButton(text="🎮 Инструкция", callback_data="play_help")],
+        [InlineKeyboardButton(text="💳 Пополнить", callback_data="deposit")],
+        [InlineKeyboardButton(text="📜 Правила", callback_data="rules")],
+        [InlineKeyboardButton(text="🎁 Бонус", callback_data="bonus")],
+    ]
+    if admin:
+        buttons.append([InlineKeyboardButton(text="⚙️ Админ панель", callback_data="admin")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+RULES_TEXT = (
+    "<b>📜 Правила, как играть и участвовать</b>\n\n"
+    "<b>1) Как делать ставки</b>:\n"
+    "• В общем чате коротко:\n"
+    "  — <b>к &lt;сумма&gt;</b> — поставить на <b>красное</b>\n"
+    "  — <b>ч &lt;сумма&gt;</b> — поставить на <b>чёрное</b>\n"
+    "  — <b>&lt;число&gt; &lt;сумма&gt;</b> — поставить на число 0..36\n\n"
+    "<b>2) Раунды</b>:\n"
+    "• После первой ставки открывается окно приёма ставок <b>10 секунд</b>.\n"
+    "• Без ставок раунд не начнётся.\n\n"
+    "<b>3) Выплаты</b>:\n"
+    "• Число 0 — <b>зелёное</b> (спец), шанс ~5%.\n"
+    "• Точное число — <b>x20</b>.\n"
+    "• Цвет — <b>x2</b>.\n\n"
+    "<b>4) Переводы</b>:\n"
+    "• Ответьте на сообщение получателя и напишите <b>п &lt;сумма&gt;</b> — перевод COINS.\n\n"
+    "<b>5) Покупка COINS</b>:\n"
+    "• Команды: <b>купить &lt;номер&gt;</b> или <b>кп &lt;номер&gt;</b> — тарифы в меню.\n\n"
+    "<b>6) Розыгрыши</b>:\n"
+    "• /giveaway &lt;сумма&gt; &lt;слотов&gt; [секунд] — только админам.\n"
+    "• Чтобы участвовать — ответьте на сообщение-розыгрыш символом <b>+</b>.\n\n"
+    "<b>7) Топ</b>:\n"
+    "• Напишите <b>топ</b> — статистика богатых пользователей (макс 15). Команда доступна раз в 30 минут.\n\n"
+    "<b>8) Прочее</b>:\n"
+    "• Напишите <b>влд</b> — информация о владельце и совладельце.\n\n"
+    f"👑 Владелец: {mention_html(OWNER_ID, OWNER_NAME)}\n"
+    f"🤝 Совладелец: {mention_html(COOWNER_ID, COOWNER_NAME)}\n"
+)
+
+# Betting rounds state
+bets_by_chat: Dict[int, Dict[str, Any]] = {}
+ROUND_WAIT = 10
+
+SPIN_FRAMES = [
+    "🎡 | ◯ ◯ ◯ ◯ ◯ ◯",
+    "🎡 / ◯ ◯ ◯ ◯ ◯ ◯",
+    "🎡 — ◯ ◯ ◯ ◯ ◯ ◯",
+    "🎡 \\ ◯ ◯ ◯ ◯ ◯ ◯",
+]
+
+# Giveaway state
+giveaways_by_chat: Dict[int, Dict[str, Any]] = {}
+
+# Top cooldowns
+_top_cooldowns: Dict[int, float] = {}
+TOP_COOLDOWN = 30 * 60  # 30 minutes
+TOP_MAX = 15
+
+# Router
+router = Router()
+
+# helpers
+def spin_wheel() -> int:
+    if random.random() < ZERO_PROB:
+        return 0
+    return random.randint(1,36)
+
+def number_color(n: int) -> str:
+    if n == 0:
+        return "green"
+    return "red" if n in RED_NUMBERS else "black"
+
+# Round logic
+async def start_round_timer(chat_id: int, bot: Bot):
+    state = bets_by_chat.get(chat_id)
+    if not state:
+        return
+    try:
+        msg = await bot.send_message(chat_id, f"🕑 Раунд начат! Делайте ставки. Оставшееся время: {ROUND_WAIT} сек")
+        state["countdown_msg_id"] = msg.message_id
+        for remaining in range(ROUND_WAIT-1, 0, -1):
+            await asyncio.sleep(1)
+            try:
+                await bot.edit_message_text(f"🕑 Раунд начат! Делайте ставки. Оставшееся время: {remaining} сек",
+                                            chat_id, state["countdown_msg_id"])
+            except Exception:
+                pass
+        await asyncio.sleep(0.5)
+        bets = state.get("bets", [])
+        if not bets:
+            await bot.send_message(chat_id, "Нет ставок — раунд отменён.")
+            bets_by_chat.pop(chat_id, None)
+            return
+        spin_msg = await bot.send_message(chat_id, "🎰 Колесо крутится... Подождите...")
+        for _ in range(8):
+            frame = random.choice(SPIN_FRAMES)
+            fake_num = random.randint(1,36)
+            await asyncio.sleep(0.35)
+            try:
+                await bot.edit_message_text(f"{frame}\n... {fake_num} ...", chat_id, spin_msg.message_id)
+            except Exception:
+                pass
+        result = spin_wheel()
+        color = number_color(result)
+        payouts: Dict[int, int] = {}
+        losers: Dict[int, int] = {}
+        for b in bets:
+            uid = b["user_id"]; amt = b["amount"]
+            if b["choice_type"] == "number":
+                if result == b["choice"]:
+                    win = amt * NUMBER_PAYOUT
+                    add_balance(uid, win)
+                    payouts[uid] = payouts.get(uid, 0) + win
+                else:
+                    losers[uid] = losers.get(uid, 0) + amt
+            elif b["choice_type"] == "color":
+                if color == b["choice"]:
+                    win = amt * COLOR_PAYOUT
+                    add_balance(uid, win)
+                    payouts[uid] = payouts.get(uid, 0) + win
+                else:
+                    losers[uid] = losers.get(uid, 0) + amt
+        result_text = f"🎯 Выпало: {result} — {color}\n\n"
+        if payouts:
+            result_text += "🏆 Победители:\n"
+            for uid,w in payouts.items():
+                name = MEMORY_DB.get(str(uid), {}).get("name")
+                result_text += f"{mention_html(uid, name)} — +{format_money(w)}\n"
+            result_text += "\n"
+        if losers:
+            result_text += "💸 Проигравшие:\n"
+            for uid,l in losers.items():
+                name = MEMORY_DB.get(str(uid), {}).get("name")
+                result_text += f"{mention_html(uid, name)} — -{format_money(l)}\n"
+            result_text += "\n"
+        result_text += "Итоги по балансам участников:\n"
+        participants = {b["user_id"] for b in bets}
+        for uid in participants:
+            name = MEMORY_DB.get(str(uid), {}).get("name")
+            result_text += f"{mention_html(uid, name)}: {format_money(get_balance(uid))} COINS\n"
+        try:
+            await bot.edit_message_text(f"🎰 Результат: {result} — {color}\n\nПодводим итоги...", chat_id, spin_msg.message_id)
+        except Exception:
+            pass
+        await asyncio.sleep(0.4)
+        await bot.send_message(chat_id, result_text, parse_mode=ParseMode.HTML)
+    except Exception:
+        logging.exception("Error in round timer")
+    finally:
+        bets_by_chat.pop(chat_id, None)
+
+# Giveaway finalize
+async def finalize_giveaway(chat_id: int, bot: Bot):
+    state = giveaways_by_chat.get(chat_id)
+    if not state:
+        return
+    try:
+        total = int(state["total"]); slots = int(state["slots"]); creator = int(state["creator"])
+        participants: Dict[int,str] = state.get("participants", {})
+        part_ids = list(participants.keys())
+        if len(part_ids) == 0:
+            add_balance(creator, total)
+            await bot.send_message(chat_id, f"Розыгрыш отменён — нет участников. Сумма {format_money(total)} возвращена организатору.")
+            return
+        winners = []
+        text = ""
+        if len(part_ids) <= slots:
+            per = total // len(part_ids)
+            remainder = total - per * len(part_ids)
+            text += f"🎉 Розыгрыш завершён — участников {len(part_ids)}, слотов {slots}.\n\n🏆 Победители и призы:\n"
+            for uid in part_ids:
+                add_balance(uid, per)
+                winners.append(uid)
+                text += f"{mention_html(uid, participants[uid])} — +{format_money(per)} COINS\n"
+            if remainder > 0:
+                add_balance(creator, remainder)
+                text += f"\nОстаток {format_money(remainder)} возвращён организатору {mention_html(creator)}."
+        else:
+            winners = random.sample(part_ids, slots)
+            per = total // slots
+            remainder = total - per * slots
+            text += f"🎉 Розыгрыш завершён — участников {len(part_ids)}, слотов {slots}.\n\n🏆 Победители:\n"
+            for i, uid in enumerate(winners):
+                award = per + (1 if i < remainder else 0)
+                add_balance(uid, award)
+                text += f"{mention_html(uid, participants.get(uid))} — +{format_money(award)} COINS\n"
+        text += "\n🔍 Текущие балансы победителей:\n"
+        for uid in winners:
+            text += f"{mention_html(uid, participants.get(uid))} — {format_money(get_balance(uid))} COINS\n"
+        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+    except Exception:
+        logging.exception("Error finalizing giveaway")
+        await bot.send_message(chat_id, "Ошибка при завершении розыгрыша.")
+    finally:
+        giveaways_by_chat.pop(chat_id, None)
+
+# Handlers
+@router.message(CommandStart())
+async def cmd_start(message: Message):
+    # show rules if opened with start=rules payload
+    text = message.text or ""
+    if "rules" in text.lower():
+        await message.answer(RULES_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(is_admin(message.from_user.id)))
+    else:
+        admin_flag = is_admin(message.from_user.id)
+        await message.answer(f"Привет, {hescape(message.from_user.full_name)}! Выберите действие:", reply_markup=inline_menu(admin_flag))
+        if message.chat.type == "private":
+            await message.answer("Главное меню:", reply_markup=main_reply_keyboard(admin_flag))
+
+@router.message(lambda m: isinstance(m.text, str) and m.text.strip() == "🎮 Играть")
+async def on_play_btn(message: Message):
+    await message.answer("Чтобы сделать ставку в общем чате напишите: 'к 100' (к — красное), 'ч 100' (ч — чёрное) или '17 500' (число и сумма). Раунд: 10 секунд.", reply_markup=main_reply_keyboard(is_admin(message.from_user.id)))
+
+@router.message(lambda m: isinstance(m.text, str) and m.text.strip() == "📜 Правила")
+async def on_rules_btn(message: Message):
+    await message.answer(RULES_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(is_admin(message.from_user.id)))
+
+@router.message(lambda m: isinstance(m.text, str) and m.text.strip() == "🎁 Бонус")
+async def on_bonus_btn(message: Message):
+    uid = message.from_user.id
+    now = time.time()
+    last = get_last_bonus(uid)
+    left = BONUS_COOLDOWN - (now - last)
+    if left > 0:
+        h = int(left // 3600); mn = int((left % 3600) // 60)
+        await message.answer(f"🎁 Бонус доступен через {h}ч {mn}м", reply_markup=main_reply_keyboard(is_admin(uid)))
+        return
+    add_balance(uid, BONUS_AMOUNT)
+    set_last_bonus(uid, now)
+    await message.answer(f"🎁 Бонус: +{format_money(BONUS_AMOUNT)} COINS\nБаланс: {format_money(get_balance(uid))}", reply_markup=main_reply_keyboard(is_admin(uid)))
+
+# When bot added to a chat -> welcome message with button to private rules
+@router.message()
+async def on_new_chat_members(message: Message):
+    if not getattr(message, "new_chat_members", None):
+        return
+    # Determine bot id/username
+    me = await message.bot.get_me()
+    bot_id_local = me.id
+    bot_username_local = me.username
+    for member in message.new_chat_members:
+        if member.id == bot_id_local:
+            bot_link = f"https://t.me/{bot_username_local}?start=rules" if bot_username_local else "https://t.me/"
+            intro = (
+                "<b>Добро пожаловать!</b>\n\n"
+                "<b>COINS CASINO</b> — игровой бот для ставок, розыгрышей и переводов COINS.\n\n"
+                "<b>Коротко:</b> делайте ставки в общем чате, участвуйте в розыгрышах и переводите COINS.\n\n"
+                "Нажмите кнопку ниже, чтобы ознакомиться с правилами и командами."
+            )
+            owner_block = (
+                "\n\n"
+                f"<b>👑 Владелец:</b> {mention_html(OWNER_ID, OWNER_NAME)}\n"
+                f"<b>🤝 Совладелец:</b> {mention_html(COOWNER_ID, COOWNER_NAME)}"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📜 Правила и команды", url=bot_link)]
+            ])
+            await message.answer(intro + owner_block, parse_mode=ParseMode.HTML, reply_markup=kb)
+            break
+
+# Regex commands
+RE_RED = re.compile(r'^\s*(?:к|красное|red)\s+(\d+)\s*$', re.IGNORECASE)
+RE_BLACK = re.compile(r'^\s*(?:ч|черное|чёрное|black)\s+(\d+)\s*$', re.IGNORECASE)
+RE_NUMBER_BET = re.compile(r'^\s*(\d{1,2}|0|36)\s+(\d+)\s*$', re.IGNORECASE)
+RE_BAL = re.compile(r'^\s*(?:баланс|б)\s*$', re.IGNORECASE)
+RE_TRANSFER = re.compile(r'^\s*(?:п|перевести)\s+(\d+)\s*$', re.IGNORECASE)
+RE_BUY = re.compile(r'^\s*(?:купить|кп)\s+(\d+)\s*$', re.IGNORECASE)
+RE_OWNER = re.compile(r'^\s*(?:влд)\s*$', re.IGNORECASE)
+RE_TOP = re.compile(r'^\s*(?:топ)\s*$', re.IGNORECASE)
+RE_REPLY_PLUS = re.compile(r'^\s*(?:\+|➕)\s*$')
+
+@router.message()
+async def short_commands_router(message: Message):
+    text = (message.text or "").strip()
+    if not text:
+        return
+    # save user name for top display
+    save_user_name(message.from_user.id, message.from_user.full_name)
+
+    # owner info
+    if RE_OWNER.match(text.lower()):
+        owner_link = mention_html(OWNER_ID, OWNER_NAME)
+        co_owner_link = mention_html(COOWNER_ID, COOWNER_NAME)
+        text_out = (
+            "<b>👑 Владелец</b>: " + owner_link + "\n"
+            "<b>🤝 Совладелец</b>: " + co_owner_link + "\n\n"
+            "<b>По вопросам и поддержке</b> пишите владельцу."
+        )
+        await message.answer(text_out, parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(is_admin(message.from_user.id)))
+        return
+
+    # top command
+    if RE_TOP.match(text.lower()):
+        chat_id = message.chat.id
+        now = time.time()
+        last = _top_cooldowns.get(chat_id, 0)
+        if now - last < TOP_COOLDOWN:
+            left = int(TOP_COOLDOWN - (now - last))
+            minutes = left // 60
+            seconds = left % 60
+            await message.answer(f"⏳ Команда доступна через {minutes}м {seconds}с", reply_markup=main_reply_keyboard(is_admin(message.from_user.id)))
+            return
+        # collect balances
+        items = []
+        for k,v in MEMORY_DB.items():
+            if k.startswith("_"): continue
+            try:
+                uid = int(k)
+            except Exception:
+                continue
+            bal = int(v.get("balance", 0))
+            name = v.get("name")
+            items.append((uid, bal, name))
+        items.sort(key=lambda x: x[1], reverse=True)
+        top = items[:TOP_MAX]
+        if not top:
+            await message.answer("Нет данных по балансам.", reply_markup=main_reply_keyboard(is_admin(message.from_user.id)))
+            _top_cooldowns[chat_id] = now
+            return
+        out = f"🏦 <b>Топ богатых (макс {TOP_MAX})</b>:\n\n"
+        rank = 1
+        for uid, bal, name in top:
+            if name:
+                link = f'<a href="tg://user?id={uid}">{hescape(name)}</a>'
+            else:
+                link = f'<a href="tg://user?id={uid}">#{uid}</a>'
+            out += f"{rank}) {link} — {format_money(bal)} COINS\n"
+            rank += 1
+        out += "\nℹ️ Команда доступна раз в 30 минут в этом чате."
+        _top_cooldowns[chat_id] = now
+        await message.answer(out, parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(is_admin(message.from_user.id)))
+        return
+
+    # balance
+    if RE_BAL.match(text.lower()):
+        uid = message.from_user.id
+        await message.answer(f"<b>👤 Профиль</b>\n\n{user_link_html_from_message(message.from_user)}\nБаланс: {format_money(get_balance(uid))} COINS", parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(is_admin(uid)))
+        return
+
+    # transfer
+    m = RE_TRANSFER.match(text.lower())
+    if m:
+        await handle_transfer_short(message, int(m.group(1)))
+        return
+
+    # buy
+    m = RE_BUY.match(text.lower())
+    if m:
+        await handle_buy_short(message, int(m.group(1)))
+        return
+
+    # giveaway join via reply '+'
+    if message.reply_to_message and RE_REPLY_PLUS.match(text) and message.reply_to_message.message_id:
+        await handle_giveaway_join(message)
+        return
+
+    # red bet
+    m = RE_RED.match(text.lower())
+    if m:
+        amt = int(m.group(1))
+        await place_group_bet(message, choice_type="color", choice="red", amount=amt)
+        return
+    # black bet
+    m = RE_BLACK.match(text.lower())
+    if m:
+        amt = int(m.group(1))
+        await place_group_bet(message, choice_type="color", choice="black", amount=amt)
+        return
+    # number
+    m = RE_NUMBER_BET.match(text.lower())
+    if m:
+        num = int(m.group(1)); amt = int(m.group(2))
+        await place_group_bet(message, choice_type="number", choice=num, amount=amt)
+        return
+    return
+
+async def handle_transfer_short(message: Message, amount: int):
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.answer("Чтобы перевести — ответьте на сообщение получателя и напишите 'п <сумма>'")
+        return
+    try:
+        amt = int(amount)
+    except ValueError:
+        await message.answer("Сумма должна быть целым числом.")
+        return
+    if amt <= 0:
+        await message.answer("Сумма > 0.")
+        return
+    from_id = message.from_user.id
+    to_user = message.reply_to_message.from_user
+    to_id = to_user.id
+    if from_id == to_id:
+        await message.answer("Нельзя переводить самому себе.")
+        return
+    if not subtract_balance(from_id, amt):
+        await message.answer("Недостаточно COINS.")
+        return
+    add_balance(to_id, amt)
+    save_user_name(to_id, to_user.full_name)
+    await message.answer(f"✅ {user_link_html_from_message(message.from_user)} перевёл {format_money(amt)} COINS → {user_link_html_from_message(to_user)}", parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(is_admin(from_id)))
+
+async def handle_buy_short(message: Message, num: int):
+    uid = message.from_user.id
+    pack = TARIFFS.get(num)
+    if not pack:
+        await message.answer("Пакет не найден. Доступные пакеты:\n" + "\n".join(f"{k}) {v['label']} — {v['STARS']}⭐" for k,v in TARIFFS.items()))
+        return
+    cost = pack["STARS"]
+    if get_stars(uid) < cost:
+        await message.answer(f"Недостаточно ⭐. Пакет стоит {cost} ⭐.")
+        return
+    subtract_stars(uid, cost)
+    add_balance(uid, pack["COINS"])
+    await message.answer(f"✅ Вы купили {pack['label']} за {cost} ⭐. Баланс: {format_money(get_balance(uid))} COINS", reply_markup=main_reply_keyboard(is_admin(uid)))
+
+# place group bet
+async def place_group_bet(message: Message, choice_type: str, choice: Any, amount: int):
+    chat_id = message.chat.id
+    uid = message.from_user.id
+    name = message.from_user.full_name or str(uid)
+    save_user_name(uid, name)
+    if amount <= 0:
+        await message.answer("Сумма должна быть > 0.")
+        return
+    if not subtract_balance(uid, amount):
+        await message.answer("Недостаточно COINS для ставки.", reply_markup=main_reply_keyboard(is_admin(uid)))
+        return
+    state = bets_by_chat.get(chat_id)
+    if not state:
+        state = {"bets": [], "task": None, "countdown_msg_id": None}
+        bets_by_chat[chat_id] = state
+        state["bets"].append({"user_id": uid, "name": name, "choice_type": choice_type, "choice": choice, "amount": amount})
+        loop = asyncio.get_running_loop()
+        state["task"] = loop.create_task(start_round_timer(chat_id, message.bot))
+        await message.answer(f"✅ Ставка принята: {hescape(name)} — {choice_type} {choice} — {format_money(amount)} COINS\nРаунд начнётся через {ROUND_WAIT} секунд.", reply_markup=main_reply_keyboard(is_admin(uid)))
+        return
+    else:
+        state["bets"].append({"user_id": uid, "name": name, "choice_type": choice_type, "choice": choice, "amount": amount})
+        await message.answer(f"✅ Ставка добавлена: {hescape(name)} — {choice_type} {choice} — {format_money(amount)} COINS", reply_markup=main_reply_keyboard(is_admin(uid)))
+        return
+
+# /bet compatibility
+@router.message(Command("bet"))
+async def cmd_bet_slash(message: Message):
+    parts = message.text.split()
+    if len(parts) != 3:
+        await message.answer("Использование: /bet <число|red|black> <сумма>")
+        return
+    choice_raw = parts[1].lower()
+    try:
+        amt = int(parts[2])
+    except ValueError:
+        await message.answer("Сумма должна быть числом.")
+        return
+    if choice_raw in ("red","к","красное"):
+        await place_group_bet(message, "color", "red", amt)
+    elif choice_raw in ("black","ч","чёрное","черное"):
+        await place_group_bet(message, "color", "black", amt)
+    else:
+        try:
+            n = int(choice_raw)
+            if 0 <= n <= 36:
+                await place_group_bet(message, "number", n, amt)
+            else:
+                await message.answer("Число должно быть 0..36.")
+        except ValueError:
+            await message.answer("Неверный выбор.")
+
+# Giveaway
+@router.message(Command("giveaway"))
+async def cmd_giveaway(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("❌ Только админы могут запускать розыгрыши.")
+        return
+    parts = message.text.split()
+    if len(parts) < 3:
+        await message.answer("Использование: /giveaway <сумма> <слотов> [секунд]. Пример: /giveaway 100000 10 60")
+        return
+    try:
+        total = int(parts[1]); slots = int(parts[2]); seconds = int(parts[3]) if len(parts)>=4 else 60
+    except ValueError:
+        await message.answer("Неверный формат.")
+        return
+    if total <= 0 or slots <= 0 or seconds <= 0:
+        await message.answer("Значения должны быть >0.")
+        return
+    creator = message.from_user.id
+    if get_balance(creator) < total:
+        await message.answer("Недостаточно COINS на балансе организатора.")
+        return
+    subtract_balance(creator, total)
+    announce = await message.answer(
+        f"🎁 Розыгрыш от {hescape(message.from_user.full_name)}!\n"
+        f"Призовой фонд: {format_money(total)} COINS — среди {slots} победителей.\n\n"
+        f"Чтобы участвовать — ответьте (reply) на это сообщение символом '+' (плюс).\n"
+        f"Сбор заявок: {seconds} секунд."
+    )
+    chat_id = message.chat.id
+    state = {"msg_id": announce.message_id, "creator": creator, "total": total, "slots": slots, "participants": {}, "task": None}
+    giveaways_by_chat[chat_id] = state
+    loop = asyncio.get_running_loop()
+    async def waiter():
+        await asyncio.sleep(seconds)
+        await finalize_giveaway(chat_id, message.bot)
+    state["task"] = loop.create_task(waiter())
+
+@router.message()
+async def handle_giveaway_join(message: Message):
+    if not message.reply_to_message or not isinstance(message.text, str):
+        return
+    txt = message.text.strip()
+    if txt not in ("+", "➕", "+1"):
+        return
+    chat_id = message.chat.id
+    state = giveaways_by_chat.get(chat_id)
+    if not state:
+        return
+    if message.reply_to_message.message_id != state.get("msg_id"):
+        return
+    uid = message.from_user.id
+    if uid in state["participants"]:
+        await message.reply("Вы уже участвуете.")
+        return
+    state["participants"][uid] = message.from_user.full_name or str(uid)
+    save_user_name(uid, message.from_user.full_name)
+    await message.reply("✅ Вы добавлены в розыгрыш.")
+
+@router.message(Command("cancel_giveaway"))
+async def cmd_cancel_giveaway(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("❌ Только админы могут отменять розыгрыши.")
+        return
+    chat_id = message.chat.id
+    state = giveaways_by_chat.pop(chat_id, None)
+    if not state:
+        await message.answer("Нет активного розыгрыша.")
+        return
+    t = state.get("task")
+    if t and not t.done():
+        t.cancel()
+    total = int(state.get("total",0)); creator = int(state.get("creator"))
+    add_balance(creator, total)
+    await message.answer(f"Розыгрыш отменён. Сумма {format_money(total)} возвращена организатору {mention_html(creator)}.", parse_mode=ParseMode.HTML)
+
+# Admin: topup, addadmin, deladmin
+@router.message(Command("topup"))
+async def cmd_topup(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("❌ Только админы.")
+        return
+    parts = message.text.split()
+    if len(parts)!=3:
+        await message.answer("Использование: /topup <id> <amount>")
+        return
+    try:
+        target = int(parts[1]); amount = int(parts[2])
+    except ValueError:
+        await message.answer("Неверный формат.")
+        return
+    add_balance(target, amount)
+    await message.answer(f"✅ Пользователю <code>{target}</code> начислено {format_money(amount)} COINS.", parse_mode=ParseMode.HTML)
+
+@router.message(Command("addadmin"))
+async def cmd_addadmin(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("❌ Только админы.")
+        return
+    parts = message.text.split()
+    if len(parts)!=2:
+        await message.answer("Использование: /addadmin <id>")
+        return
+    try:
+        t = int(parts[1])
+    except ValueError:
+        await message.answer("Неверный ID"); return
+    if add_admin_to_db(t):
+        await message.answer(f"✅ {t} добавлен в админы")
+    else:
+        await message.answer("Уже админ")
+
+@router.message(Command("deladmin"))
+async def cmd_deladmin(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("❌ Только админы.")
+        return
+    parts = message.text.split()
+    if len(parts)!=2:
+        await message.answer("Использование: /deladmin <id>")
+        return
+    try:
+        t = int(parts[1])
+    except ValueError:
+        await message.answer("Неверный ID"); return
+    admins = get_admins()
+    if t not in admins:
+        await message.answer("Не найден"); return
+    if len(admins) <= 1:
+        await message.answer("Нельзя удалить последнего админа"); return
+    if remove_admin_from_db(t):
+        await message.answer(f"✅ {t} удалён из админов")
+    else:
+        await message.answer("Ошибка")
+
+# Run bot
+async def main():
+    load_db()
+    if "_admins" not in MEMORY_DB:
+        MEMORY_DB["_admins"] = list(ADMINS)
+        save_db()
+    if not BOT_TOKEN:
+        logging.error("BOT_TOKEN не задан. Вставь токен в CONFIG и перезапусти.")
+        return
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+    dp.include_router(router)
+    # get bot info and print simple start info
+    me = await bot.get_me()
+    logging.info(f"Starting bot @{me.username} (id {me.id})")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout)
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        logging.info("Bot stopped")
